@@ -166,8 +166,8 @@ Output:
 */
 ```
 
-#### 2. `step(deltaMs?: number): MinecraftSceneState`
-Steps the physics engine forward by `deltaMs` (default `16.666ms` / 60 FPS tick), renders a WebGL frame, increments `stepCount`, and returns the updated `MinecraftSceneState`.
+#### 2. `step(deltaMs?: number, options?: { render?: boolean }): MinecraftSceneState`
+Steps the physics engine forward by `deltaMs` (default `16.666ms` / 60 FPS tick), optionally renders a WebGL frame (`options.render`, default `true`), increments `stepCount`, and returns the updated `MinecraftSceneState`.
 
 ```typescript
 // Fast-forward physics simulation by 15 ticks of 50ms each (headless mode)
@@ -266,9 +266,9 @@ export TYPESAFE_API_KEY="your-typesafe-api-key"
 # or export JEV_API_KEY="your-typesafe-api-key"
 ```
 
-### 3. Fast Mocked Unit Tests (`npm run test:unit`)
+### 3. Fast Unit Tests (`npm run test:unit`)
 
-Run fast mocked unit tests verifying Jev request formatting, response parsing, confidence gating, physical safety bounds, and deterministic heuristic fallback (zero live network calls):
+Run fast unit tests (`tests/*.test.mjs`) verifying Jev request formatting, response parsing, confidence gating, physical safety bounds, deterministic heuristic fallback (zero live network calls), and spatial heatmap density/eviction:
 
 ```bash
 npm run test:unit

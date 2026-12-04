@@ -1,0 +1,29 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TYPESAFE_API_KEY: ''
+      JEV_API_KEY: ''
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build -- --outDir "$RUNNER_TEMP/gametester-build"
+      - run: npx playwright install --with-deps chromium
+      - run: npm test
+      - name: Check validation leaves tracked files clean
+        run: git diff --exit-code HEAD
