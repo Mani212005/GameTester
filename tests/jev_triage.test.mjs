@@ -15,7 +15,7 @@
  * 11. Mock client injection (zero live network calls)
  */
 
-import test from 'node:test';
+import test, { after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
@@ -31,6 +31,14 @@ import {
 } from '../src/jev/client.ts';
 import { evaluateDeterministicFallback } from '../src/jev/fallback.ts';
 import { JevTriageEngine, triagePhysicsFailure } from '../src/jev/triage.ts';
+
+const networkFetch = mock.method(globalThis, 'fetch', () => {
+  throw new Error('Unexpected network request in the mocked Jev unit suite');
+});
+
+after(() => {
+  assert.equal(networkFetch.mock.callCount(), 0);
+});
 
 test('Jev Request Builder generates valid TypeSafe System One schema', () => {
   const signals = {
@@ -246,6 +254,61 @@ test('Safety Ceilings: Float drift exceeding max delta ceiling without explicit 
   assert.equal(result.autoMarkedPass, false);
   assert.equal(result.requiresHumanReview, true);
   assert.match(result.reason, /exceeded safety ceiling/i);
+});
+
+test('Measured displacement and velocity can block drift when reported deltas are smaller', async () => {
+  const cases = [
+    {
+      testName: 'Underreported displacement',
+      expected: { position: 0 },
+      actual: { position: 0.12 },
+      delta: { position: 0.001 },
+    },
+    {
+      testName: 'Underreported vector velocity',
+      expected: { velocity: { x: 0, y: 0, z: 0 } },
+      actual: { velocity: { x: 0.4, y: 0.4, z: 0 } },
+      delta: { velocity: 0 },
+    },
+    {
+      testName: 'Signed velocity delta without measurements',
+      expected: {},
+      actual: {},
+      delta: { velocity: -0.75 },
+    },
+  ];
+
+  for (const signals of cases) {
+    const result = await triagePhysicsFailure(signals, {
+      mockDecisionHandler: () => ({ cause: 'float_variance_drift', confidence: 0.99, model: 'mock_jev' }),
+    });
+    assert.equal(result.action, 'FLAG_HUMAN_INSPECTION', signals.testName);
+    assert.equal(result.autoMarkedPass, false, signals.testName);
+
+    const fallback = await triagePhysicsFailure(signals, { apiKey: '' });
+    assert.equal(fallback.source, 'heuristic_fallback', signals.testName);
+    assert.equal(fallback.autoMarkedPass, false, signals.testName);
+  }
+});
+
+test('Non-finite measured magnitudes cannot auto-pass as drift', async () => {
+  for (const signals of [
+    { expected: { position: 0 }, actual: { position: NaN } },
+    { expected: { velocity: -Number.MAX_VALUE }, actual: { velocity: Number.MAX_VALUE } },
+  ]) {
+    const evidence = {
+      ...signals,
+      testName: 'Invalid measured kinematics',
+      delta: { position: 0.001, velocity: 0.001 },
+    };
+    const result = await triagePhysicsFailure(evidence, {
+      mockDecisionHandler: () => ({ cause: 'float_variance_drift', confidence: 0.99, model: 'mock_jev' }),
+    });
+    assert.equal(result.action, 'FLAG_HUMAN_INSPECTION');
+
+    const fallback = await triagePhysicsFailure(evidence, { apiKey: '' });
+    assert.equal(fallback.action, 'FAIL_REGRESSION');
+  }
 });
 
 test('Safety Ceilings: Float drift with clipping penetration NEVER auto-passes', async () => {

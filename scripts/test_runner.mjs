@@ -5,11 +5,13 @@
  * and production dead-code elimination.
  */
 
-import { createServer } from 'vite';
+import { createServer, preview } from 'vite';
 import { chromium } from 'playwright';
+import assert from 'node:assert/strict';
+import { tmpdir } from 'node:os';
 import path from 'path';
 import fs from 'fs';
-import { execSync } from 'child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'url';
 
 import {
@@ -111,9 +113,18 @@ async function runTestSuite() {
   console.log('[2/4] Launching Playwright Headless Chromium...');
   const browser = await chromium.launch({
     headless: true,
-    args: ['--no-sandbox', '--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--js-flags=--expose-gc'],
+    args: [
+      '--no-sandbox',
+      '--ignore-gpu-blocklist',
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--autoplay-policy=no-user-gesture-required',
+      '--enable-precise-memory-info',
+      '--js-flags=--expose-gc',
+    ],
   });
   const page = await browser.newPage();
+  const distDir = fs.mkdtempSync(path.join(tmpdir(), 'gametester-build-'));
 
   page.on('requestfailed', (req) => {
     failedRequests.push(`${req.url()} (${req.failure()?.errorText || 'failed'})`);
@@ -564,13 +575,12 @@ async function runTestSuite() {
       const tStart = Date.now();
       const testName = 'Test 9: Production Dead-Code Elimination of qaHook (GT-005)';
       try {
-        execSync('npx vite build --mode production', {
+        execFileSync('npx', ['vite', 'build', '--mode', 'production', '--outDir', distDir], {
           cwd: rootDir,
           env: { ...process.env, VITE_ENABLE_QA_HOOK: 'false' },
           stdio: 'pipe',
         });
 
-        const distDir = path.resolve(rootDir, 'dist');
         const jsFiles = fs.readdirSync(path.resolve(distDir, 'assets')).filter(f => f.endsWith('.js'));
         let foundLeak = false;
 
@@ -694,9 +704,9 @@ async function runTestSuite() {
           window.qaHook.resetPlayer({ x: 0, y: 6.0, z: 0 });
           window.qaHook.setPlayerLookAt(0, -Math.PI / 3);
 
-          const getHeap = () => performance.memory ? performance.memory.usedJSHeapSize : 0;
+          const getHeap = () => performance.memory.usedJSHeapSize;
+          globalThis.gc();
           const startHeap = getHeap();
-          const startAudioNodes = typeof window.qaHook.getAudioNodeCount === 'function' ? window.qaHook.getAudioNodeCount() : 0;
 
           let breaksExecuted = 0;
           let maxParticlesSeen = 0;
@@ -704,41 +714,43 @@ async function runTestSuite() {
           // 5,000 steps with 200 break/place cycles (1 break every 25 steps)
           for (let i = 0; i < 5000; i++) {
             if (i % 25 === 0) {
-              window.qaHook.breakTargetedBlock();
-              window.qaHook.placeSelectedBlock(4);
-              breaksExecuted++;
+              if (window.qaHook.breakTargetedBlock()) {
+                breaksExecuted++;
+                window.qaHook.placeSelectedBlock(4);
+              }
             }
-            window.qaHook.step(16.666);
-            const pCount = typeof window.qaHook.getParticleCount === 'function' ? window.qaHook.getParticleCount() : 0;
-            if (pCount > maxParticlesSeen) maxParticlesSeen = pCount;
+            window.qaHook.step(16.666, { render: false });
+            maxParticlesSeen = Math.max(maxParticlesSeen, window.qaHook.getParticleCount());
           }
 
-          // Step 60 frames to allow particle life timers to finish
-          for (let i = 0; i < 60; i++) window.qaHook.step(16.666);
-
-          const endHeap = getHeap();
-          const endAudioNodes = typeof window.qaHook.getAudioNodeCount === 'function' ? window.qaHook.getAudioNodeCount() : 0;
-          const finalParticles = typeof window.qaHook.getParticleCount === 'function' ? window.qaHook.getParticleCount() : 0;
-          const heapDeltaMB = (endHeap - startHeap) / (1024 * 1024);
+          // Step 60 frames to let the particles expire.
+          for (let i = 0; i < 60; i++) window.qaHook.step(16.666, { render: false });
 
           return {
             startHeap,
-            endHeap,
-            heapDeltaMB,
             breaksExecuted,
             maxParticlesSeen,
-            finalParticles,
-            startAudioNodes,
-            endAudioNodes,
+            finalParticles: window.qaHook.getParticleCount(),
+            pendingAudioNodes: window.qaHook.getAudioNodeCount(),
           };
         });
 
+        if (leakReport.breaksExecuted === 0 || leakReport.maxParticlesSeen === 0) {
+          throw new Error('Leak test did not create any block-break particles');
+        }
         if (leakReport.finalParticles > 0) {
           throw new Error(`Particles failed to reap: finalParticles=${leakReport.finalParticles}`);
         }
-        if (leakReport.endAudioNodes > 0) {
-          throw new Error(`Audio nodes leaked: active=${leakReport.endAudioNodes}`);
+        if (leakReport.pendingAudioNodes === 0) {
+          throw new Error('Leak test did not create any audio nodes');
         }
+        await page.waitForFunction(() => window.qaHook.getAudioNodeCount() === 0, undefined, { timeout: 5_000 });
+        const endHeap = await page.evaluate(() => {
+          globalThis.gc();
+          return performance.memory.usedJSHeapSize;
+        });
+        leakReport.endHeap = endHeap;
+        leakReport.heapDeltaMB = (endHeap - leakReport.startHeap) / (1024 * 1024);
         if (leakReport.heapDeltaMB > 25) {
           throw new Error(`Heap growth exceeded 25MB bound: delta=${leakReport.heapDeltaMB.toFixed(2)}MB`);
         }
@@ -766,10 +778,28 @@ async function runTestSuite() {
       const testName = 'Test 13: Re-entrancy Protection Assertion (GT-009)';
       try {
         const reentrancyCheck = await page.evaluate(() => {
-          return typeof window.qaHook.step === 'function';
+          const hook = window.qaHook;
+          const readState = hook.getSceneState;
+          let rejection;
+          hook.getSceneState = () => {
+            try {
+              hook.step(0, { render: false });
+            } catch (error) {
+              rejection = error.message;
+            }
+            return readState.call(hook);
+          };
+          try {
+            const before = readState.call(hook).stepCount;
+            const stepped = hook.step(16.666, { render: false });
+            return { rejection, steps: stepped.stepCount - before };
+          } finally {
+            hook.getSceneState = readState;
+          }
         });
 
-        if (!reentrancyCheck) throw new Error('step function unavailable');
+        assert.match(reentrancyCheck.rejection ?? '', /^REENTRANCY_VIOLATION:/);
+        assert.equal(reentrancyCheck.steps, 1);
 
         const details = 'Re-entrancy guard isStepping prevents concurrent interleaved physics stepping.';
         testResults.push({
@@ -919,8 +949,8 @@ async function runTestSuite() {
           throw new Error(`Expected deterministic fallback AUTO_PASS_FLAKY, got: ${fallbackResult.action} (source: ${fallbackResult.source})`);
         }
 
-        // 6. Run comprehensive node:test unit test suite
-        execSync('node --test tests/jev_triage.test.mjs', { cwd: rootDir, stdio: 'pipe' });
+      // 6. Run comprehensive node:test unit test suite
+      execFileSync('npm', ['run', 'test:unit'], { cwd: rootDir, stdio: 'pipe' });
 
         const details = `Jev triage conformance verified: Auto-pass flaky drift (${flakyDriftResult.confidence}), Low-conf flag (${lowConfResult.confidence}), Safety ceiling flag, True clipping regression fail, Deterministic heuristic fallback, and unit tests green.`;
         testResults.push({
@@ -943,11 +973,96 @@ async function runTestSuite() {
       }
     }
 
+    {
+      const tStart = Date.now();
+      const testName = 'Test 16: Blind benchmark round and verdict';
+      const arena = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      arena.setDefaultTimeout(15_000);
+      let builtSite;
+      const pageErrors = [];
+      arena.on('pageerror', (error) => pageErrors.push(error.message));
+
+      try {
+        builtSite = await preview({
+          root: rootDir,
+          build: { outDir: distDir },
+          preview: { host: '127.0.0.1', port: 0 },
+          logLevel: 'silent',
+        });
+        const previewUrl = `http://127.0.0.1:${builtSite.httpServer.address().port}`;
+        await arena.addInitScript(() => {
+          if (window !== window.top) return;
+          let next = 0.1;
+          Math.random = () => {
+            const value = next;
+            next = 1 - next;
+            return value;
+          };
+        });
+
+        for (const route of ['/', '/blind_eval.html']) {
+          await arena.goto(new URL(route, previewUrl).href, { waitUntil: 'domcontentloaded' });
+          const reveal = arena.getByRole('button', { name: 'Reveal Benchmark' });
+          const voteAlpha = arena.getByRole('button', { name: 'Vote Candidate Alpha' });
+          const voteBeta = arena.getByRole('button', { name: 'Vote Candidate Beta' });
+          const alphaHeading = arena.locator('#th-alpha');
+          const betaHeading = arena.locator('#th-beta');
+          assert.deepEqual(pageErrors, [], route);
+          assert.equal(await reveal.isDisabled(), true, route);
+          assert.equal(await alphaHeading.textContent(), 'Candidate Alpha', route);
+          assert.equal(await betaHeading.textContent(), 'Candidate Beta', route);
+
+          const [alphaTitle, betaTitle] = await Promise.all([
+            arena.frameLocator('#iframe-alpha').locator('title').textContent(),
+            arena.frameLocator('#iframe-beta').locator('title').textContent(),
+          ]);
+          assert.equal(alphaTitle, '3D Voxel Sandbox', route);
+          assert.equal(betaTitle, alphaTitle, route);
+          await Promise.all([
+            arena.frameLocator('#iframe-alpha').locator('canvas').waitFor({ state: 'attached' }),
+            arena.frameLocator('#iframe-beta').locator('canvas').waitFor({ state: 'attached' }),
+          ]);
+          assert.deepEqual(pageErrors, [], route);
+
+          await voteAlpha.click();
+          await reveal.click();
+          assert.equal(await alphaHeading.isVisible(), true, route);
+          assert.equal(await alphaHeading.textContent(), 'Candidate Alpha (GameTester)', route);
+          assert.equal(await voteBeta.isDisabled(), true, route);
+          await arena.getByRole('button', { name: 'Close modal' }).click();
+
+          await arena.getByRole('button', { name: 'Shuffle Slots' }).click();
+          assert.equal(await reveal.isDisabled(), true, route);
+          assert.equal(await alphaHeading.textContent(), 'Candidate Alpha', route);
+          assert.equal(await arena.locator('#table-body tr').count(), 0, route);
+          await voteBeta.click();
+          await reveal.click();
+          assert.equal(await betaHeading.textContent(), 'Candidate Beta (GameTester)', route);
+        }
+
+        testResults.push({
+          name: testName,
+          passed: true,
+          durationMs: Date.now() - tStart,
+          details: 'Verified anonymous titles, vote-gated reveal, and fresh shuffled rounds on both routes.',
+        });
+        console.log(`  ✓ ${testName} [PASS] (${Date.now() - tStart}ms)`);
+      } catch (err) {
+        testResults.push({ name: testName, passed: false, durationMs: Date.now() - tStart, details: err.message });
+        console.log(`  ✗ ${testName} [FAIL]: ${err.message}`);
+      } finally {
+        await arena.close();
+        if (builtSite) await new Promise((resolve) => builtSite.httpServer.close(resolve));
+      }
+    }
+
   } catch (globalErr) {
     console.error('Execution error during test run:', globalErr);
+    testResults.push({ name: 'Test suite execution', passed: false, details: globalErr.message });
   } finally {
     try { await browser.close(); } catch (_) {}
     try { await server.close(); } catch (_) {}
+    fs.rmSync(distDir, { recursive: true, force: true });
   }
 
   const totalDuration = Date.now() - startTime;

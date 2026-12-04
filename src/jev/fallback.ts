@@ -10,7 +10,9 @@
  */
 
 import { CONFIDENCE_THRESHOLDS } from './constants.ts';
-import type { FailureCause, JevDecisionResult, PhysicsEngineSignals } from './types.ts';
+import type { JevDecisionResult, PhysicsEngineSignals, Vector3D } from './types.ts';
+
+type Kinematics = PhysicsEngineSignals['expected'];
 
 /**
  * Executes the deterministic fallback evaluation on physics engine signals.
@@ -130,8 +132,8 @@ export function evaluateDeterministicFallback(signals: PhysicsEngineSignals): Je
   };
 }
 
-function hasNonFiniteOrWarp(expected: any, actual: any): boolean {
-  const checkValues = (obj: any): boolean => {
+function hasNonFiniteOrWarp(expected: Kinematics, actual: Kinematics): boolean {
+  const checkValues = (obj: unknown): boolean => {
     if (obj == null) return false;
     if (typeof obj === 'number') {
       return !Number.isFinite(obj);
@@ -151,56 +153,30 @@ function hasNonFiniteOrWarp(expected: any, actual: any): boolean {
   return posDelta > 5.0;
 }
 
-export function computePositionDelta(expected: any, actual: any, explicitDelta?: number): number {
-  if (typeof explicitDelta === 'number' && Number.isFinite(explicitDelta)) {
-    return explicitDelta;
-  }
-
-  const expPos = expected?.position;
-  const actPos = actual?.position;
-
-  if (typeof expPos === 'number' && typeof actPos === 'number') {
-    return Math.abs(actPos - expPos);
-  }
-
-  if (
-    typeof expPos === 'object' &&
-    typeof actPos === 'object' &&
-    expPos !== null &&
-    actPos !== null
-  ) {
-    const dx = (actPos.x ?? 0) - (expPos.x ?? 0);
-    const dy = (actPos.y ?? 0) - (expPos.y ?? 0);
-    const dz = (actPos.z ?? 0) - (expPos.z ?? 0);
-    return Math.sqrt(dx * dx + dy * dy + dz * dz);
-  }
-
-  return 0;
+export function computePositionDelta(expected: Kinematics, actual: Kinematics, reported?: number): number {
+  return largestDelta(expected.position, actual.position, reported);
 }
 
-export function computeVelocityDelta(expected: any, actual: any, explicitDelta?: number): number {
-  if (typeof explicitDelta === 'number' && Number.isFinite(explicitDelta)) {
-    return explicitDelta;
+export function computeVelocityDelta(expected: Kinematics, actual: Kinematics, reported?: number): number {
+  return largestDelta(expected.velocity, actual.velocity, reported);
+}
+
+function largestDelta(
+  expected: number | Vector3D | undefined,
+  actual: number | Vector3D | undefined,
+  reported: number | undefined,
+): number {
+  const reportedMagnitude = reported !== undefined && Number.isFinite(reported) ? Math.abs(reported) : 0;
+  if (typeof expected === 'number' && typeof actual === 'number') {
+    const measured = Math.abs(actual - expected);
+    return Number.isFinite(measured) ? Math.max(reportedMagnitude, measured) : Infinity;
   }
-
-  const expVel = expected?.velocity;
-  const actVel = actual?.velocity;
-
-  if (typeof expVel === 'number' && typeof actVel === 'number') {
-    return Math.abs(actVel - expVel);
+  if (expected && typeof expected === 'object' && actual && typeof actual === 'object') {
+    const dx = (actual.x ?? 0) - (expected.x ?? 0);
+    const dy = (actual.y ?? 0) - (expected.y ?? 0);
+    const dz = (actual.z ?? 0) - (expected.z ?? 0);
+    const measured = Math.hypot(dx, dy, dz);
+    return Number.isFinite(measured) ? Math.max(reportedMagnitude, measured) : Infinity;
   }
-
-  if (
-    typeof expVel === 'object' &&
-    typeof actVel === 'object' &&
-    expVel !== null &&
-    actVel !== null
-  ) {
-    const dvx = (actVel.x ?? 0) - (expVel.x ?? 0);
-    const dvy = (actVel.y ?? 0) - (expVel.y ?? 0);
-    const dvz = (actVel.z ?? 0) - (expVel.z ?? 0);
-    return Math.sqrt(dvx * dvx + dvy * dvy + dvz * dvz);
-  }
-
-  return 0;
+  return reportedMagnitude;
 }

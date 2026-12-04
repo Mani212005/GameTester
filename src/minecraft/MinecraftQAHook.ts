@@ -29,6 +29,7 @@ export class MinecraftQAHook implements Observable {
   private voxelWorld: VoxelWorld;
   private controls: PlayerControls;
   private particleManager?: any;
+  private readonly readAudioNodeCount: () => number;
 
   private manualMode: boolean = false;
   private isStepping: boolean = false;
@@ -46,6 +47,7 @@ export class MinecraftQAHook implements Observable {
     voxelWorld: VoxelWorld;
     controls: PlayerControls;
     particleManager?: any;
+    readAudioNodeCount?: () => number;
   }) {
     this.scene = options.scene;
     this.cannonWorld = options.cannonWorld;
@@ -54,6 +56,7 @@ export class MinecraftQAHook implements Observable {
     this.voxelWorld = options.voxelWorld;
     this.controls = options.controls;
     this.particleManager = options.particleManager;
+    this.readAudioNodeCount = options.readAudioNodeCount ?? (() => 0);
 
     this.navMeshAgent = new NavMeshAgent(this);
     this.heatmapGenerator = new HeatmapGenerator(this.scene);
@@ -82,6 +85,10 @@ export class MinecraftQAHook implements Observable {
     return ['voxels', 'spatial-graph', 'raycast', 'particles', 'audio', 'heatmap', 'navmesh'];
   }
 
+  public getAudioNodeCount(): number {
+    return this.readAudioNodeCount();
+  }
+
   public isManualMode(): boolean {
     return this.manualMode;
   }
@@ -101,7 +108,7 @@ export class MinecraftQAHook implements Observable {
     }
   }
 
-  public step(deltaMs: number = 16.666): MinecraftSceneState {
+  public step(deltaMs: number = 16.666, { render = true }: { render?: boolean } = {}): MinecraftSceneState {
     if (this.isStepping) {
       throw new Error('REENTRANCY_VIOLATION: step() called while a physics step is already in flight');
     }
@@ -128,7 +135,7 @@ export class MinecraftQAHook implements Observable {
       }
 
       this.stepCount++;
-      this.renderer.render(this.scene, this.camera);
+      if (render) this.renderer.render(this.scene, this.camera);
 
       return this.getSceneState();
     } finally {

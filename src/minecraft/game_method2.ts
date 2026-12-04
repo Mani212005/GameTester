@@ -373,6 +373,7 @@ if (import.meta.env.VITE_ENABLE_QA_HOOK === 'true') {
     voxelWorld,
     controls,
     particleManager,
+    readAudioNodeCount: () => audioSystem.activeNodeCount,
   });
 
   // Extend qaHookInstance with Method 2 diagnostic metrics
