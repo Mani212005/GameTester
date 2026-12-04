@@ -949,8 +949,8 @@ async function runTestSuite() {
           throw new Error(`Expected deterministic fallback AUTO_PASS_FLAKY, got: ${fallbackResult.action} (source: ${fallbackResult.source})`);
         }
 
-      // 6. Run comprehensive node:test unit test suite
-      execFileSync('npm', ['run', 'test:unit'], { cwd: rootDir, stdio: 'pipe' });
+        // 6. Run comprehensive node:test unit test suite
+        execFileSync('npm', ['run', 'test:unit'], { cwd: rootDir, stdio: 'pipe' });
 
         const details = `Jev triage conformance verified: Auto-pass flaky drift (${flakyDriftResult.confidence}), Low-conf flag (${lowConfResult.confidence}), Safety ceiling flag, True clipping regression fail, Deterministic heuristic fallback, and unit tests green.`;
         testResults.push({
