@@ -132,19 +132,19 @@ export function evaluateDeterministicFallback(signals: PhysicsEngineSignals): Je
   };
 }
 
-function hasNonFiniteOrWarp(expected: Kinematics, actual: Kinematics): boolean {
-  const checkValues = (obj: unknown): boolean => {
-    if (obj == null) return false;
-    if (typeof obj === 'number') {
-      return !Number.isFinite(obj);
-    }
-    if (typeof obj === 'object') {
-      return Object.values(obj).some(checkValues);
-    }
-    return false;
-  };
+function hasNonFiniteValue(value: unknown): boolean {
+  if (value == null) return false;
+  if (typeof value === 'number') {
+    return !Number.isFinite(value);
+  }
+  if (typeof value === 'object') {
+    return Object.values(value).some(hasNonFiniteValue);
+  }
+  return false;
+}
 
-  if (checkValues(expected) || checkValues(actual)) {
+function hasNonFiniteOrWarp(expected: Kinematics, actual: Kinematics): boolean {
+  if (hasNonFiniteValue(expected) || hasNonFiniteValue(actual)) {
     return true;
   }
 
@@ -166,7 +166,10 @@ function largestDelta(
   actual: number | Vector3D | undefined,
   reported: number | undefined,
 ): number {
-  const reportedMagnitude = reported !== undefined && Number.isFinite(reported) ? Math.abs(reported) : 0;
+  if (hasNonFiniteValue(reported) || hasNonFiniteValue(expected) || hasNonFiniteValue(actual)) {
+    return Infinity;
+  }
+  const reportedMagnitude = typeof reported === 'number' ? Math.abs(reported) : 0;
   if (typeof expected === 'number' && typeof actual === 'number') {
     const measured = Math.abs(actual - expected);
     return Number.isFinite(measured) ? Math.max(reportedMagnitude, measured) : Infinity;

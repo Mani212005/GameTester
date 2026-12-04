@@ -291,15 +291,18 @@ test('Measured displacement and velocity can block drift when reported deltas ar
   }
 });
 
-test('Non-finite measured magnitudes cannot auto-pass as drift', async () => {
+test('Non-finite measured or reported magnitudes cannot auto-pass as drift', async () => {
   for (const signals of [
-    { expected: { position: 0 }, actual: { position: NaN } },
-    { expected: { velocity: -Number.MAX_VALUE }, actual: { velocity: Number.MAX_VALUE } },
+    { expected: { position: 0 }, actual: { position: NaN }, delta: { position: 0.001, velocity: 0.001 } },
+    { expected: { velocity: -Number.MAX_VALUE }, actual: { velocity: Number.MAX_VALUE }, delta: { position: 0.001, velocity: 0.001 } },
+    { expected: {}, actual: {}, delta: { position: NaN } },
+    { expected: {}, actual: {}, delta: { velocity: -Infinity } },
+    { expected: {}, actual: { position: NaN }, delta: { position: 0.001 } },
+    { expected: { velocity: { x: 0, y: Infinity, z: 0 } }, actual: { velocity: 0 }, delta: { velocity: 0.001 } },
   ]) {
     const evidence = {
+      testName: 'Invalid kinematics',
       ...signals,
-      testName: 'Invalid measured kinematics',
-      delta: { position: 0.001, velocity: 0.001 },
     };
     const result = await triagePhysicsFailure(evidence, {
       mockDecisionHandler: () => ({ cause: 'float_variance_drift', confidence: 0.99, model: 'mock_jev' }),
