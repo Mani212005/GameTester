@@ -40,6 +40,9 @@ export class VoxelWorld {
   // >0 while a bulk edit is running; setBlock then leaves meshing to the caller.
   private deferRebuild = 0;
 
+  // Block tallies are only rescanned after an edit; steady-state reads reuse them.
+  private cachedCounts: { totalBlocks: number; blockCounts: Record<string, number> } | null = null;
+
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.atlas = createTextureAtlas();
@@ -65,6 +68,7 @@ export class VoxelWorld {
       }
     }
     this.chunks.clear();
+    this.cachedCounts = null;
     this.generateTerrain(this.seed);
     this.rebuildWorld();
   }
@@ -99,6 +103,7 @@ export class VoxelWorld {
     const chunk = this.getChunk(cx, cz);
     chunk.blocks[chunk.getIndex(lx, y, lz)] = type;
     chunk.dirty = true;
+    this.cachedCounts = null;
     
     // Neighbor dirty flags
     if (lx === 0) { const c = this.chunks.get(`${cx-1},${cz}`); if (c) c.dirty = true; }
@@ -311,6 +316,20 @@ export class VoxelWorld {
   }
 
   public getVoxelState(): VoxelWorldState {
+    if (this.cachedCounts === null) this.cachedCounts = this.tallyBlocks();
+    const { totalBlocks, blockCounts } = this.cachedCounts;
+    // Fresh objects per call so callers can never mutate the cache.
+    return {
+      totalBlocks,
+      blockCounts: { ...blockCounts },
+      bounds: {
+        min: { x: this.minX, y: this.minY, z: this.minZ },
+        max: { x: this.maxX, y: this.maxY, z: this.maxZ },
+      },
+    };
+  }
+
+  private tallyBlocks(): { totalBlocks: number; blockCounts: Record<string, number> } {
     // Tally by numeric type in the hot loop; names are resolved once per type afterwards.
     const tally = new Uint32Array(256);
     const firstSeen: number[] = [];
@@ -332,10 +351,6 @@ export class VoxelWorld {
     return {
       totalBlocks: Object.values(counts).reduce((a, b) => a + b, 0),
       blockCounts: counts,
-      bounds: {
-        min: { x: this.minX, y: this.minY, z: this.minZ },
-        max: { x: this.maxX, y: this.maxY, z: this.maxZ },
-      },
     };
   }
 
