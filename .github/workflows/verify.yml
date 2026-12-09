@@ -12,9 +12,10 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same PR supersedes the older run. Runs on main are never cancelled.
+# A newer push to the same PR supersedes the older run. Each main push gets its own
+# group (keyed by commit) so a queued run is never replaced and no merge goes unverified.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
