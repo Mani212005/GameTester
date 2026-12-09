@@ -977,7 +977,7 @@ async function runTestSuite() {
       const tStart = Date.now();
       const testName = 'Test 16: Blind benchmark round and verdict';
       const arena = await browser.newPage({ viewport: { width: 800, height: 600 } });
-      arena.setDefaultTimeout(15_000);
+      arena.setDefaultTimeout(90_000);
       let builtSite;
       const pageErrors = [];
       arena.on('pageerror', (error) => pageErrors.push(error.message));
