@@ -4,9 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+    # Docs-only changes cannot affect the build or the suite (nothing reads *.md).
+    # The push-to-main run above is deliberately unfiltered so every merge is verified.
+    paths-ignore:
+      - '**/*.md'
 
 permissions:
   contents: read
+
+# A newer push to the same PR supersedes the older run. Runs on main are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-test:
@@ -22,8 +31,22 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
-      - run: npm run build -- --outDir "$RUNNER_TEMP/gametester-build"
-      - run: npx playwright install --with-deps chromium
+      # Type-check only. The production bundle is built (and its qaHook dead-code
+      # elimination asserted) by Test 9 of `npm test`, so a separate vite build
+      # here would just repeat that work.
+      - run: npx tsc
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Install Playwright system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
       - run: npm test
       - name: Check validation leaves tracked files clean
         run: git diff --exit-code HEAD
