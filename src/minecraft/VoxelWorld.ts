@@ -5,6 +5,31 @@ import { createTextureAtlas } from './textures';
 const CHUNK_SIZE = 16;
 const CHUNK_SIZE_Y = 32;
 
+// Chunk extent and block-array stride per axis (0: X, 1: Y, 2: Z); index = x + z * 16 + y * 256.
+const CHUNK_DIMS = [CHUNK_SIZE, CHUNK_SIZE_Y, CHUNK_SIZE];
+const BLOCK_STRIDE = [1, CHUNK_SIZE * CHUNK_SIZE, CHUNK_SIZE];
+
+// Reused by every chunk build so a re-mesh allocates only the final geometry buffers.
+const MESH_SCRATCH = {
+  mask: new Int8Array(CHUNK_SIZE_Y * CHUNK_SIZE),
+  maskBlock: new Uint8Array(CHUNK_SIZE_Y * CHUNK_SIZE),
+  positions: new Float32Array(12 * 1024),
+  normals: new Float32Array(12 * 1024),
+  uvs: new Float32Array(8 * 1024),
+  indices: new Uint32Array(6 * 1024),
+  grow() {
+    const grown = <T extends Float32Array | Uint32Array>(a: T): T => {
+      const b = new (a.constructor as new (n: number) => T)(a.length * 2);
+      b.set(a);
+      return b;
+    };
+    this.positions = grown(this.positions);
+    this.normals = grown(this.normals);
+    this.uvs = grown(this.uvs);
+    this.indices = grown(this.indices);
+  },
+};
+
 class Chunk {
   blocks = new Uint8Array(CHUNK_SIZE * CHUNK_SIZE_Y * CHUNK_SIZE);
   mesh?: THREE.Mesh;
@@ -180,138 +205,163 @@ export class VoxelWorld {
       chunk.mesh = undefined;
     }
 
-    // Greedy meshing
-    const positions: number[] = [];
-    const normals: number[] = [];
-    const uvs: number[] = [];
-    const indices: number[] = [];
-    let indexOffset = 0;
+    // Greedy meshing. Everything below works on typed arrays and flat strides
+    // (no per-face array allocation); the emitted geometry is identical to the
+    // previous number[]-based implementation.
+    const blocks = chunk.blocks;
+    const scratch = MESH_SCRATCH;
+    let quads = 0;
+    // Layers above the highest block are pure AIR and can never emit a face, so
+    // the Y extent of every scan stops there (typically a third of the chunk).
+    let top = blocks.length - 1;
+    while (top >= 0 && blocks[top] === 0) top--;
+    const activeY = (top >> 8) + 1;
+    const activeDims = [CHUNK_SIZE, activeY, CHUNK_SIZE];
+    let positions = scratch.positions;
+    let normals = scratch.normals;
+    let uvs = scratch.uvs;
+    let indices = scratch.indices;
 
-    const CHUNK_DIMS = [CHUNK_SIZE, CHUNK_SIZE_Y, CHUNK_SIZE];
-    
     // Axes: 0: X, 1: Y, 2: Z
     for (let axis = 0; axis < 3; axis++) {
       const u = (axis + 1) % 3;
       const v = (axis + 2) % 3;
-      const x = [0, 0, 0];
-      const q = [0, 0, 0];
-      const mask = new Int32Array(CHUNK_DIMS[u] * CHUNK_DIMS[v]);
-      const maskBlock = new Int32Array(CHUNK_DIMS[u] * CHUNK_DIMS[v]);
-      q[axis] = 1;
+      const dimA = activeDims[axis];
+      const dimU = activeDims[u];
+      const dimV = activeDims[v];
+      const lastPlane = CHUNK_DIMS[axis] - 1;
+      const strideA = BLOCK_STRIDE[axis];
+      const strideU = BLOCK_STRIDE[u];
+      const strideV = BLOCK_STRIDE[v];
+      const mask = scratch.mask;
+      const maskBlock = scratch.maskBlock;
 
-      for (x[axis] = -1; x[axis] < CHUNK_DIMS[axis]; ) {
+      for (let plane = -1; plane < dimA; plane++) {
+        // plane = -1 uses AIR below the chunk; the last plane of the chunk uses AIR above it.
+        const base0 = plane * strideA;
+        const base1 = base0 + strideA;
+        const has0 = plane >= 0;
+        const has1 = plane < lastPlane;
         let n = 0;
-        for (x[v] = 0; x[v] < CHUNK_DIMS[v]; ++x[v]) {
-          for (x[u] = 0; x[u] < CHUNK_DIMS[u]; ++x[u]) {
-            const block0 = x[axis] >= 0 ? chunk.blocks[chunk.getIndex(x[0], x[1], x[2])] : BlockType.AIR;
-            const block1 = x[axis] < CHUNK_DIMS[axis] - 1 ? chunk.blocks[chunk.getIndex(x[0] + q[0], x[1] + q[1], x[2] + q[2])] : BlockType.AIR;
-            
-            let b0Solid = block0 !== BlockType.AIR;
-            let b1Solid = block1 !== BlockType.AIR;
-            // Water culls water, leaves cull leaves, but solid vs transparent
-            if (block0 === block1 && block0 !== BlockType.AIR) { b0Solid = false; b1Solid = false; }
-            if (b0Solid && !b1Solid) {
+        for (let j = 0; j < dimV; j++) {
+          const rowOffset = j * strideV;
+          for (let i = 0; i < dimU; i++) {
+            const offset = rowOffset + i * strideU;
+            const block0 = has0 ? blocks[base0 + offset] : 0;
+            const block1 = has1 ? blocks[base1 + offset] : 0;
+            // Same-type neighbours (water/leaves/solid) cull each other; AIR (0) never emits a face.
+            // maskBlock is only read where mask is non-zero, so it is left stale elsewhere.
+            if (block0 === block1) {
+              mask[n] = 0;
+            } else if (block1 === 0) {
               mask[n] = 1; // Face looking positive
               maskBlock[n] = block0;
-            } else if (!b0Solid && b1Solid) {
+            } else if (block0 === 0) {
               mask[n] = -1; // Face looking negative
               maskBlock[n] = block1;
             } else {
               mask[n] = 0;
-              maskBlock[n] = 0;
             }
             n++;
           }
         }
-        ++x[axis];
+
+        const planeCoord = plane + 1;
         n = 0;
-        for (let j = 0; j < CHUNK_DIMS[v]; ++j) {
-          for (let i = 0; i < CHUNK_DIMS[u]; ) {
+        for (let j = 0; j < dimV; j++) {
+          for (let i = 0; i < dimU; ) {
             const c = mask[n];
+            if (c === 0) { i++; n++; continue; }
             const blockType = maskBlock[n];
-            if (c !== 0) {
-              let w = 1;
-              while (i + w < CHUNK_DIMS[u] && mask[n + w] === c && maskBlock[n + w] === blockType) {
-                w++;
+            let w = 1;
+            while (i + w < dimU && mask[n + w] === c && maskBlock[n + w] === blockType) w++;
+            let h = 1;
+            let done = false;
+            for (; j + h < dimV; h++) {
+              const row = n + h * dimU;
+              for (let k = 0; k < w; k++) {
+                if (mask[row + k] !== c || maskBlock[row + k] !== blockType) { done = true; break; }
               }
-              let h = 1;
-              let done = false;
-              for (; j + h < CHUNK_DIMS[v]; h++) {
-                for (let k = 0; k < w; k++) {
-                  if (mask[n + k + h * CHUNK_DIMS[u]] !== c || maskBlock[n + k + h * CHUNK_DIMS[u]] !== blockType) {
-                    done = true;
-                    break;
-                  }
-                }
-                if (done) break;
-              }
-              
-              x[u] = i;
-              x[v] = j;
-              const du = [0, 0, 0];
-              const dv = [0, 0, 0];
-              du[u] = w;
-              dv[v] = h;
-
-              const xA = x[0], yA = x[1], zA = x[2];
-              const xB = xA + du[0], yB = yA + du[1], zB = zA + du[2];
-              const xC = xB + dv[0], yC = yB + dv[1], zC = zB + dv[2];
-              const xD = xA + dv[0], yD = yA + dv[1], zD = zA + dv[2];
-
-              // Normal and face mapping
-              let nx = 0, ny = 0, nz = 0;
-              let faceIndex = 0;
-              if (axis === 0) { nx = c; faceIndex = c > 0 ? 0 : 1; }
-              if (axis === 1) { ny = c; faceIndex = c > 0 ? 2 : 3; }
-              if (axis === 2) { nz = c; faceIndex = c > 0 ? 4 : 5; }
-
-              const uvsArr = this.atlas.uvs[blockType] || this.atlas.uvs[BlockType.DIRT];
-              const uvIdx = uvsArr[faceIndex];
-              const uvMin = uvIdx / 10.0; // 10 textures total
-              const uvMax = (uvIdx + 1) / 10.0;
-              const eps = 0.001; // fix bleeding
-
-              if (c > 0) {
-                positions.push(xA, yA, zA, xB, yB, zB, xC, yC, zC, xD, yD, zD);
-                indices.push(indexOffset, indexOffset + 1, indexOffset + 2, indexOffset, indexOffset + 2, indexOffset + 3);
-                uvs.push(0, uvMin+eps, w, uvMin+eps, w, uvMax-eps, 0, uvMax-eps);
-              } else {
-                positions.push(xA, yA, zA, xD, yD, zD, xC, yC, zC, xB, yB, zB);
-                indices.push(indexOffset, indexOffset + 1, indexOffset + 2, indexOffset, indexOffset + 2, indexOffset + 3);
-                uvs.push(0, uvMin+eps, 0, uvMax-eps, w, uvMax-eps, w, uvMin+eps);
-              }
-
-              for(let k = 0; k < 4; k++) normals.push(nx, ny, nz);
-              indexOffset += 4;
-
-              for (let l = 0; l < h; ++l) {
-                for (let k = 0; k < w; ++k) {
-                  mask[n + k + l * CHUNK_DIMS[u]] = 0;
-                }
-              }
-              i += w;
-              n += w;
-            } else {
-              i++;
-              n++;
+              if (done) break;
             }
+
+            // Corner coordinates: A at (i, j) in the (u, v) plane, B = A + w*u, D = A + h*v.
+            let xA = 0, yA = 0, zA = 0;
+            if (axis === 0) { xA = planeCoord; yA = i; zA = j; }
+            else if (axis === 1) { yA = planeCoord; zA = i; xA = j; }
+            else { zA = planeCoord; xA = i; yA = j; }
+            let dux = 0, duy = 0, duz = 0, dvx = 0, dvy = 0, dvz = 0;
+            if (u === 0) dux = w; else if (u === 1) duy = w; else duz = w;
+            if (v === 0) dvx = h; else if (v === 1) dvy = h; else dvz = h;
+            const xB = xA + dux, yB = yA + duy, zB = zA + duz;
+            const xC = xB + dvx, yC = yB + dvy, zC = zB + dvz;
+            const xD = xA + dvx, yD = yA + dvy, zD = zA + dvz;
+
+            const faceIndex = axis * 2 + (c > 0 ? 0 : 1);
+            const uvsArr = this.atlas.uvs[blockType] || this.atlas.uvs[BlockType.DIRT];
+            const uvIdx = uvsArr[faceIndex];
+            const uvMin = uvIdx / 10.0 + 0.001; // 10 textures total; eps fixes bleeding
+            const uvMax = (uvIdx + 1) / 10.0 - 0.001;
+
+            if ((quads + 1) * 12 > positions.length) {
+              scratch.grow();
+              positions = scratch.positions; normals = scratch.normals; uvs = scratch.uvs; indices = scratch.indices;
+            }
+            const p = quads * 12;
+            const t = quads * 8;
+            const ii = quads * 6;
+            const vo = quads * 4;
+            if (c > 0) {
+              positions[p] = xA; positions[p + 1] = yA; positions[p + 2] = zA;
+              positions[p + 3] = xB; positions[p + 4] = yB; positions[p + 5] = zB;
+              positions[p + 6] = xC; positions[p + 7] = yC; positions[p + 8] = zC;
+              positions[p + 9] = xD; positions[p + 10] = yD; positions[p + 11] = zD;
+              uvs[t] = 0; uvs[t + 1] = uvMin; uvs[t + 2] = w; uvs[t + 3] = uvMin;
+              uvs[t + 4] = w; uvs[t + 5] = uvMax; uvs[t + 6] = 0; uvs[t + 7] = uvMax;
+            } else {
+              positions[p] = xA; positions[p + 1] = yA; positions[p + 2] = zA;
+              positions[p + 3] = xD; positions[p + 4] = yD; positions[p + 5] = zD;
+              positions[p + 6] = xC; positions[p + 7] = yC; positions[p + 8] = zC;
+              positions[p + 9] = xB; positions[p + 10] = yB; positions[p + 11] = zB;
+              uvs[t] = 0; uvs[t + 1] = uvMin; uvs[t + 2] = 0; uvs[t + 3] = uvMax;
+              uvs[t + 4] = w; uvs[t + 5] = uvMax; uvs[t + 6] = w; uvs[t + 7] = uvMin;
+            }
+            indices[ii] = vo; indices[ii + 1] = vo + 1; indices[ii + 2] = vo + 2;
+            indices[ii + 3] = vo; indices[ii + 4] = vo + 2; indices[ii + 5] = vo + 3;
+            const nx = axis === 0 ? c : 0, ny = axis === 1 ? c : 0, nz = axis === 2 ? c : 0;
+            for (let k = 0; k < 12; k += 3) {
+              normals[p + k] = nx; normals[p + k + 1] = ny; normals[p + k + 2] = nz;
+            }
+            quads++;
+
+            for (let l = 0; l < h; l++) {
+              const row = n + l * dimU;
+              for (let k = 0; k < w; k++) mask[row + k] = 0;
+            }
+            i += w;
+            n += w;
           }
         }
       }
     }
 
-    if (positions.length > 0) {
+    if (quads > 0) {
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-      geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-      geo.setIndex(indices);
-      const mesh = new THREE.Mesh(geo, this.material);
-      mesh.position.set(chunk.x * CHUNK_SIZE, 0, chunk.z * CHUNK_SIZE);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      this.scene.add(mesh);
-      chunk.mesh = mesh;
+      geo.setAttribute('position', new THREE.BufferAttribute(positions.slice(0, quads * 12), 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(normals.slice(0, quads * 12), 3));
+      geo.setAttribute('uv', new THREE.BufferAttribute(uvs.slice(0, quads * 8), 2));
+      // Same index width three.js picks for a plain number[] (Uint32 once any index reaches 65535).
+      const indexCount = quads * 6;
+      geo.setIndex(new THREE.BufferAttribute(
+        quads * 4 - 1 >= 65535 ? Uint32Array.from(indices.subarray(0, indexCount)) : Uint16Array.from(indices.subarray(0, indexCount)),
+        1
+      ));
+      const mesh3 = new THREE.Mesh(geo, this.material);
+      mesh3.position.set(chunk.x * CHUNK_SIZE, 0, chunk.z * CHUNK_SIZE);
+      mesh3.castShadow = true;
+      mesh3.receiveShadow = true;
+      this.scene.add(mesh3);
+      chunk.mesh = mesh3;
     }
   }
 
